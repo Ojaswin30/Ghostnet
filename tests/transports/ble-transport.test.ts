@@ -31,11 +31,25 @@ test("BLE adapter fragments and reassembles messages larger than the GATT MTU", 
   await a.stop(); await b.stop();
 });
 
-test("BLE rejects broadcast and disconnected sends", async () => {
+test("BLE rejects broadcast by default and rejects disconnected sends", async () => {
   const driver = new MockBleGattDriver(); const adapter = new BleTransportAdapter({ id: "ble-reject", driver });
   await adapter.initialize(); await adapter.start();
   const broadcast = await adapter.send({ ...message(new Uint8Array([1])), destinationNodeId: "broadcast" });
   assert.equal(broadcast.accepted, false);
   await adapter.stop(); const offline = await adapter.send(message(new Uint8Array([1])));
   assert.equal(offline.accepted, false);
+});
+
+test("BLE sends broadcast packets when allowBroadcast is enabled", async () => {
+  const aDriver = new MockBleGattDriver(); const bDriver = new MockBleGattDriver(); aDriver.pairWith(bDriver);
+  const a = new BleTransportAdapter({ id: "ble-bcast-a", driver: aDriver, allowBroadcast: true });
+  const b = new BleTransportAdapter({ id: "ble-bcast-b", driver: bDriver, allowBroadcast: true });
+  await a.initialize(); await b.initialize(); await a.start(); await b.start();
+  const received: TransportMessage[] = []; b.onReceive(item => received.push(item));
+  const result = await a.send({ ...message(new TextEncoder().encode("hello mesh")), destinationNodeId: "broadcast" });
+  assert.equal(result.accepted, true);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].destinationNodeId, undefined);
+  assert.equal(new TextDecoder().decode(received[0].payload), "hello mesh");
+  await a.stop(); await b.stop();
 });

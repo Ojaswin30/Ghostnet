@@ -17,10 +17,28 @@ export default function Dashboard() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
 
   useEffect(() => {
-    fetch("/api/network", { cache: "no-store" })
-      .then((response) => response.json())
-      .then(setSnapshot)
-      .catch(() => setSnapshot(null));
+    let active = true;
+    const controller = new AbortController();
+    fetch("/api/network", { cache: "no-store", signal: controller.signal })
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      })
+      .then((data: unknown) => {
+        if (!active) return;
+        if (data && typeof data === "object" && Array.isArray((data as Snapshot).nodes) && Array.isArray((data as Snapshot).links)) {
+          setSnapshot(data as Snapshot);
+        } else {
+          setSnapshot(null);
+        }
+      })
+      .catch(() => {
+        if (active) setSnapshot(null);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, []);
 
   return (

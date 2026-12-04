@@ -25,6 +25,8 @@ export interface BleTransportConfig {
   mtu?: number;
   maxMessageBytes?: number;
   writeDelayMs?: number;
+  /** Allow sending broadcast packets (encoded with empty destinationNodeId) over GATT. */
+  allowBroadcast?: boolean;
 }
 
 export class BleTransportAdapter implements TransportAdapter {
@@ -39,6 +41,7 @@ export class BleTransportAdapter implements TransportAdapter {
   private rxCount = 0;
   private readonly mtu: number;
   private readonly maxMessageBytes: number;
+  private readonly allowBroadcast: boolean;
 
   constructor(private readonly config: BleTransportConfig) {
     if (!config.id.trim()) throw new Error("BLE adapter ID is required");
@@ -46,11 +49,12 @@ export class BleTransportAdapter implements TransportAdapter {
     // 20 bytes is the default ATT characteristic value size (23-byte ATT MTU - 3).
     this.mtu = config.mtu ?? 20;
     this.maxMessageBytes = config.maxMessageBytes ?? 48 * 1024;
+    this.allowBroadcast = config.allowBroadcast ?? false;
     if (this.mtu <= BLE_FRAGMENT_HEADER_BYTES || this.mtu > 512) throw new Error(`BLE write size must be between ${BLE_FRAGMENT_HEADER_BYTES + 1} and 512 bytes`);
     this.capabilities = {
       maxPayloadBytes: Math.min(this.maxMessageBytes, Math.max(1, (this.mtu - BLE_FRAGMENT_HEADER_BYTES) * 255 - 256)),
       estimatedBandwidthBps: 100_000,
-      supportsBroadcast: false,
+      supportsBroadcast: this.allowBroadcast,
       supportsUnicast: true,
       supportsAcknowledgements: true,
       longRange: false,
@@ -80,9 +84,11 @@ export class BleTransportAdapter implements TransportAdapter {
   }
   async send(message: TransportMessage): Promise<{ accepted: boolean; reason?: string }> {
     if (this.state !== "ready" || !this.config.driver.isConnected()) return { accepted: false, reason: "BLE is not connected" };
-    if (!message.destinationNodeId || message.destinationNodeId === "broadcast") return { accepted: false, reason: "BLE GATT adapter requires a unicast destination" };
+    const isBroadcast = !message.destinationNodeId || message.destinationNodeId === "broadcast";
+    if (!this.allowBroadcast && isBroadcast) return { accepted: false, reason: "BLE GATT adapter requires a unicast destination" };
     try {
-      const packet = encodePacket(transportMessageToEnvelope(message), this.maxMessageBytes);
+      const normalized: TransportMessage = isBroadcast ? { ...message, destinationNodeId: undefined } : message;
+      const packet = encodePacket(transportMessageToEnvelope(normalized), this.maxMessageBytes);
       const frames = packet.byteLength <= this.mtu ? [packet] : fragmentBlePacket(message.messageId, packet, this.mtu);
       for (let index = 0; index < frames.length; index++) {
         await this.config.driver.write(frames[index]);
@@ -191,7 +197,7 @@ interface WebBluetoothDevice extends EventTarget {
   gatt?: { connected: boolean; connect(): Promise<WebBluetoothServer>; disconnect(): void };
 }
 interface WebBluetoothApi {
-  requestDevice(options: { filters?: Array<{ namePrefix: string }>; optionalServices: string[]; acceptAllDevices?: boolean }): Promise<WebBluetoothDevice>;
+  requestDevice(options: { filters?: Array<{ namePrefix?: string; services?: string[] }>; optionalServices: string[]; acceptAllDevices?: boolean }): Promise<WebBluetoothDevice>;
 }
 
 /** Browser Web Bluetooth GATT central. Requires a user gesture for requestDevice(). */
@@ -200,16 +206,22 @@ export class WebBluetoothGattDriver implements BleGattDriver {
   private server?: WebBluetoothServer;
   private characteristic?: WebBluetoothCharacteristic;
   private readonly handlers = new Set<(data: Uint8Array) => void>();
-  constructor(private readonly options: { serviceUuid: string; characteristicUuid: string; deviceNamePrefix?: string }) {}
+  constructor(private readonly options: { serviceUuid: string; characteristicUuid: string; deviceNamePrefix?: string; filterByService?: boolean; onDisconnect?: () => void }) {}
+  get peerName(): string | undefined { return this.device?.name; }
   async connect(): Promise<void> {
     const bluetooth = (navigator as Navigator & { bluetooth?: WebBluetoothApi }).bluetooth;
     if (!bluetooth) throw new Error("Web Bluetooth is unavailable in this browser or context");
+    const filters = this.options.deviceNamePrefix
+      ? [{ namePrefix: this.options.deviceNamePrefix }]
+      : this.options.filterByService
+        ? [{ services: [this.options.serviceUuid] }]
+        : undefined;
     this.device = await bluetooth.requestDevice({
-      filters: this.options.deviceNamePrefix ? [{ namePrefix: this.options.deviceNamePrefix }] : undefined,
+      filters,
       optionalServices: [this.options.serviceUuid],
-      acceptAllDevices: !this.options.deviceNamePrefix,
+      acceptAllDevices: !filters,
     });
-    this.device.addEventListener("gattserverdisconnected", () => { this.server = undefined; this.characteristic = undefined; });
+    this.device.addEventListener("gattserverdisconnected", this.handleDisconnected);
     this.server = await this.device.gatt!.connect();
     const service = await this.server.getPrimaryService(this.options.serviceUuid);
     this.characteristic = await service.getCharacteristic(this.options.characteristicUuid);
@@ -217,6 +229,7 @@ export class WebBluetoothGattDriver implements BleGattDriver {
     this.characteristic.addEventListener("characteristicvaluechanged", this.onCharacteristicValue);
   }
   async disconnect(): Promise<void> {
+    if (this.device) this.device.removeEventListener("gattserverdisconnected", this.handleDisconnected);
     if (this.characteristic) this.characteristic.removeEventListener("characteristicvaluechanged", this.onCharacteristicValue);
     if (this.device?.gatt?.connected) this.device.gatt.disconnect();
     this.characteristic = undefined; this.server = undefined;
@@ -230,6 +243,11 @@ export class WebBluetoothGattDriver implements BleGattDriver {
   }
   onData(handler: (data: Uint8Array) => void): () => void { this.handlers.add(handler); return () => this.handlers.delete(handler); }
   isConnected(): boolean { return !!this.server?.connected && !!this.characteristic; }
+  private readonly handleDisconnected = (): void => {
+    this.server = undefined;
+    this.characteristic = undefined;
+    this.options.onDisconnect?.();
+  };
   private readonly onCharacteristicValue = (event: Event): void => {
     const value = (event.target as WebBluetoothCharacteristic | null)?.value;
     if (!value) return;
