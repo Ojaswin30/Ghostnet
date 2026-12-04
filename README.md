@@ -438,10 +438,8 @@ If no LICENSE file is present, the repository should be considered under its def
 
 ---
 
-<p align="center">
-  <b>👻 GhostNet</b>
-  <br>
-  Communication Beyond Connectivity.
-  <br><br>
-  <i>No Internet. No Central Server. A New Approach to Communication.</i>
-</p>
+See `.kiro/steering/` and `.kiro/specs/`. Inspect existing files before applying changes to another GhostNet checkout.
+
+## Additional transports: BLE and Ethernet
+
+GhostNet now includes BLE GATT and Ethernet/TCP transport adapters behind the shared `TransportAdapter` contract. See [`docs/MULTI_TRANSPORT_GUIDE.md`](docs/MULTI_TRANSPORT_GUIDE.md) for registration examples, BLE peripheral requirements, LAN peer discovery, and deployment limitations. The automated tests use a mock BLE link and local TCP loopback; physical BLE interoperability and multi-host LAN operation still require device testing.
